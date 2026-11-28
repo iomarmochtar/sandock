@@ -32,6 +32,11 @@ class VolumeTest(BaseTestCase):
         self.assertEqual(o.driver, None)
         self.assertEqual(o.driver_opts, {})
         self.assertEqual(o.labels, {})
+        self.assertEqual(o.executor, None)
+
+    def test_executor_set(self) -> None:
+        o = Volume(executor="apple_container")
+        self.assertEqual(o.executor, "apple_container")
 
 
 class NetworkTest(BaseTestCase):
@@ -332,6 +337,98 @@ class MainConfigTest(BaseTestCase):
         )
         with self.assertRaisesRegex(
             SandboxExecConfig, "no config found to be extended by key `not_exists`"
+        ):
+            self.obj(**sample_cfg)
+
+    def test_post_init_extends_nested(self) -> None:
+        """Test nested extends: first_prog -> second_prog -> third_prog"""
+        sample_cfg = dict(
+            programs=dict(
+                third_prog=dict(
+                    image="ubuntu:20.04",
+                    exec="bash",
+                    env={"BASE": "value"},
+                ),
+                second_prog=dict(
+                    extends=["third_prog"],
+                    image="ubuntu:22.04",
+                    env={"SECOND": "layer"},
+                    volumes=["vol1:/data"],
+                ),
+                first_prog=dict(
+                    extends=["second_prog"],
+                    image="ubuntu:24.04",
+                    env={"FIRST": "top"},
+                    cap_add=["SYS_ADMIN"],
+                ),
+            )
+        )
+        o = self.obj(**sample_cfg)
+        
+        # first_prog should inherit all properties from second_prog and third_prog
+        first = o.programs["first_prog"]
+        self.assertEqual(first.image, "ubuntu:24.04")  # overridden at first_prog
+        self.assertEqual(first.exec, "bash")  # inherited from third_prog
+        self.assertEqual(first.volumes, ["vol1:/data"])  # inherited from second_prog
+        self.assertEqual(first.cap_add, ["SYS_ADMIN"])  # defined at first_prog
+        # env should be merged from all three levels
+        self.assertEqual(first.env, {"BASE": "value", "SECOND": "layer", "FIRST": "top"})
+
+    def test_post_init_extends_nested_multiple_inheritance(self) -> None:
+        """Test complex nested extends with multiple inheritance paths"""
+        sample_cfg = dict(
+            programs=dict(
+                base1=dict(
+                    image="alpine:3.18",
+                    exec="sh",
+                    env={"BASE1": "val1"},
+                ),
+                base2=dict(
+                    image="alpine:3.19",
+                    exec="bash",
+                    env={"BASE2": "val2"},
+                    volumes=["base2vol:/base2"],
+                ),
+                middle=dict(
+                    extends=["base1"],
+                    env={"MIDDLE": "val3"},
+                    ports=["8080:8080"],
+                ),
+                top=dict(
+                    extends=["middle", "base2"],
+                    image="alpine:latest",
+                    env={"TOP": "val4"},
+                ),
+            )
+        )
+        o = self.obj(**sample_cfg)
+        
+        top = o.programs["top"]
+        self.assertEqual(top.image, "alpine:latest")  # overridden at top
+        self.assertEqual(top.exec, "bash")  # from base2 (last in extends list)
+        self.assertEqual(top.ports, ["8080:8080"])  # from middle
+        self.assertEqual(top.volumes, ["base2vol:/base2"])  # from base2
+        # env should merge from all sources
+        self.assertEqual(top.env, {"BASE1": "val1", "MIDDLE": "val3", "BASE2": "val2", "TOP": "val4"})
+
+    def test_post_init_extends_circular_dependency(self) -> None:
+        """Test that circular extends dependencies are detected"""
+        sample_cfg = dict(
+            programs=dict(
+                prog1=dict(
+                    extends=["prog2"],
+                    image="ubuntu:20.04",
+                    exec="bash",
+                ),
+                prog2=dict(
+                    extends=["prog1"],
+                    image="ubuntu:22.04",
+                    exec="sh",
+                ),
+            )
+        )
+        with self.assertRaisesRegex(
+            SandboxExecConfig, "circular extends dependency detected"
         ):
             self.obj(**sample_cfg)
 

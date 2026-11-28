@@ -320,12 +320,12 @@ class CmdVolumeTest(SkeltonCmdTest):
 
     @contextmanager
     def obj_volmgr_backup(self, **kwargs) -> Iterator[Tuple[CmdVolume, MagicMock]]:
-        # mock backup property on VolumeMgr, this only to shorten some repetitive
+        # mock get_backup_mgr method on VolumeMgr, this only to shorten some repetitive
         with patch.object(
-            VolumeMgr, "backup", new_callable=PropertyMock
-        ) as mock_backup_prop:
+            VolumeMgr, "get_backup_mgr"
+        ) as mock_get_backup_mgr:
             mock_backup_mgr = MagicMock()
-            mock_backup_prop.return_value = mock_backup_mgr
+            mock_get_backup_mgr.return_value = mock_backup_mgr
 
             # not expecting there is a password prompt for backup password
             kwargs.setdefault("cfg", dummy_main_cfg(backup=dict(no_password=True)))
@@ -400,15 +400,16 @@ class CmdVolumeTest(SkeltonCmdTest):
             mock_backup_mgr.get_snapshot_by.return_value = backup_snapshot
             o.main()
 
-            mock_backup_mgr.get_snapshot_by.asert_called_once_with(
-                id="123abc", must_exists=True
+            mock_backup_mgr.get_snapshot_by.assert_called_once_with(
+                id="123abc"
             )
-            mock_backup_mgr.restore.asert_called_once_with(
+            mock_backup_mgr.restore.assert_called_once_with(
                 snapshot=backup_snapshot,
                 target_volume="target_vol",
                 force=True,
                 excludes=["this", "that"],
                 overwrite="always",
+                executor=None
             )
 
     def test_backup_create_combined_targets(self) -> None:

@@ -266,12 +266,26 @@ class SandboxExec(object):
         )
 
     def ensure_custom_image(self, image_name: Optional[str] = None) -> None:
-        """
-        if it's intended to use custom image
-        """
+        # ensuring custom image is created first (including the dependent images)
         image_name = image_name or self.program.image
-        build_image = self.cfg.images.get(image_name) or self.program.build
+
+        # attempt 1: it might from the defined images config
+        build_image = self.cfg.images.get(image_name)
+        # attempt 2: refer to current program build
+        if not build_image and image_name == self.program.image:
+            build_image = self.program.build
+
+        # attempt 3: search for any other programs that refer to the img
         if not build_image:
+            for name, prog in self.cfg.programs.items():
+                if name != self.name and prog.image == image_name and prog.build:
+                    log.debug(f"custom image {image_name} has dependent to build image at prog {name}")
+                    build_image = prog.build
+                    image_name = prog.image
+                    break
+
+        if not build_image:
+            log.debug("no custom image identified")
             return
 
         # recursively check for any dependent before build

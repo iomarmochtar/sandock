@@ -438,6 +438,94 @@ class SandboxExecTest(BaseTestCase):
                         ],
                     )
 
+    def test_ensure_custom_image_prevent_loop(self) -> None:
+        """
+        ensure the check on the custom image only happen once to prevent the loop (py: max depth recursion exception)
+        """
+        shell_mock_side_effects = [
+            dict(returncode=1),  # docker image inspect for custom_pydev
+            dict(returncode=0),  # docker image build custom_pydev
+        ]
+        with mock_shell_exec(side_effects=shell_mock_side_effects) as rs:
+            cfg = dummy_main_cfg(
+                program_kwargs=dict(
+                    image="custom_pydev",
+                    build={
+                        "depends_on": "nothing",
+                        "dockerfile_inline": "FROM abc",
+                    })
+            )
+            o = self.obj(cfg=cfg)
+
+            with tempfile.TemporaryDirectory() as td:
+                docker_file_temp = os.path.join(td, "dockerfile")
+                with mock.patch.multiple(
+                    tempfile,
+                    mkdtemp=mock.Mock(return_value="/tmp/dst"),
+                    mktemp=mock.Mock(return_value=docker_file_temp),
+                ):
+                    o.ensure_custom_image()
+
+                    self.assertListEqual(
+                        extract_first_call_arg_list(m=rs),
+                        [
+                            f"{self.default_executor} image inspect custom_pydev",
+                            f"{self.default_executor} build -t custom_pydev -f {docker_file_temp} /tmp/dst",
+                        ],
+                    )
+
+    def test_ensure_custom_image_depends_on_other_program_image(self) -> None:
+        """
+        depends_on can be refered to another program image
+        """
+        shell_mock_side_effects = [
+            dict(returncode=1),  # docker image inspect for custom:xyz
+            dict(returncode=0),  # docker image build custom:xyz
+            dict(returncode=1),  # docker image inspect for custom:pydev
+            dict(returncode=0),  # docker image build custom:pydev
+        ]
+
+        cfg = dummy_main_cfg(
+            programs=dict(
+                pydev=dict(
+                    image="custom:pydev",
+                    exec="bash",
+                    build=dict(
+                        depends_on="custom:xyz",
+                        dockerfile_inline="FROM custom:xyz"
+                    )
+                ),
+                xyz=dict(
+                    image="custom:xyz",
+                    exec="bash",
+                    build=dict(
+                        dockerfile_inline="FROM fufufafa"
+                    )
+                )
+            )
+        )
+        with mock_shell_exec(side_effects=shell_mock_side_effects) as rs:
+            o = self.obj(cfg=cfg)
+
+            with tempfile.TemporaryDirectory() as td:
+                docker_file_temp = os.path.join(td, "dockerfile")
+                with mock.patch.multiple(
+                    tempfile,
+                    mkdtemp=mock.Mock(return_value="/tmp/dst"),
+                    mktemp=mock.Mock(return_value=docker_file_temp),
+                ):
+                    o.ensure_custom_image()
+                    extract_first_call_arg_list(m=rs)
+                    self.assertListEqual(
+                        extract_first_call_arg_list(m=rs),
+                        [
+                            f"{self.default_executor} image inspect custom:xyz",
+                            f"{self.default_executor} build -t custom:xyz -f {docker_file_temp} /tmp/dst",
+                            f"{self.default_executor} image inspect custom:pydev",
+                            f"{self.default_executor} build -t custom:pydev -f {docker_file_temp} /tmp/dst",
+                        ],
+                    )
+
     @mock.patch.object(SandboxExec, "custom_image_dockerfile_store")
     def test_ensure_custom_image_auto_create_dumped_exists(
         self, dockerfile_store: MagicMock

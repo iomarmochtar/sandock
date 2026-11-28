@@ -1,7 +1,7 @@
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Any
+from typing import Dict, Optional, Any, Set
 from pathlib import Path
 from ..shared import dict_merge, log, fetch_prop, flatten_list, KV, CONFIG_PATH_ENV, FETCH_PROP_ENABLE_ENV
 from ..exceptions import SandboxExecConfig
@@ -26,6 +26,7 @@ class Volume(object):
     driver: Optional[str] = None
     driver_opts: Dict[str, str] = field(default_factory=dict)
     labels: Dict[str, str] = field(default_factory=dict)
+    executor: Optional[str] = None
 
 
 @dataclass
@@ -64,6 +65,38 @@ class MainConfig(object):
     networks: Dict[str, Network] = field(default_factory=dict)
     executors: Dict[str, Executor] = field(default_factory=dict)
 
+    def _resolve_extends(self, key: str, prop_val: KV, visited: Optional[Set[str]] = None) -> KV:
+        """
+        Recursively resolve extends chain for a given key.
+        Returns the fully merged config after resolving all extends.
+        """
+        if visited is None:
+            visited = set()
+
+        if key in visited:
+            raise SandboxExecConfig(f"circular extends dependency detected: {key}")
+
+        visited.add(key)
+
+        item: KV = prop_val.get(key, {})
+        if not item:
+            raise SandboxExecConfig(f"no config found to be extended by key `{key}`")
+
+        # if it's already as object, take the raw config that still in KV
+        item = item._raw.copy() if hasattr(item, "_raw") else item.copy()
+
+        # recursively resolve extends for this item
+        extends: KV = {}
+        for extend_key in item.pop("extends", []):
+            extended = self._resolve_extends(extend_key, prop_val, visited.copy())
+            extends = dict_merge(extends, extended)
+
+        # merge the extends with the current item
+        if extends:
+            item = dict_merge(extends, item)
+
+        return item
+
     def __post_init__(self) -> None:
         build_if_set(self, attr="config", cls=Configuration)
         expanded_configs = self.config.expand_configs()
@@ -92,22 +125,8 @@ class MainConfig(object):
                     continue
 
                 # extend to another declaration, the direct declaration will be the top priority
-                extends: KV = {}
-                for extend_key in v.pop("extends", []):
-                    extend_props = prop_val.get(extend_key)
-                    if not extend_props:
-                        raise SandboxExecConfig(
-                            f"no config found to be extended by key `{extend_key}`"
-                        )
-
-                    # if it's already as object, take the raw config that still in KV
-                    if hasattr(extend_props, "_raw"):
-                        extend_props = extend_props._raw
-
-                    extends = dict_merge(extends, extend_props)
-
-                if extends:
-                    v = dict_merge(extends, v)
+                if "extends" in v:
+                    v = self._resolve_extends(k, prop_val)
 
                 config_obj = prop_cls(**v)
                 config_obj._raw = v

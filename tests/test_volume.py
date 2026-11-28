@@ -407,7 +407,250 @@ class TestBackupMgr(TestCase):
                     "123abc:/source_vol_abc_vol",
                     "--target=/restore_vol_target_vol",
                 ],
+                executor=None,
             )
+
+    @patch.object(BackupMgr, "restic_run_cmd")
+    @patch.object(BackupMgr, "get_snapshot_by")
+    def test_restore_with_explicit_executor(
+        self, mock_get_snapshot_by: MagicMock, mock_restic_run_cmd: MagicMock
+    ) -> None:
+        """Test restore with explicit executor parameter"""
+        with mock_shell_exec() as msh:
+            mock_get_snapshot_by.return_value = sample_snapshot_obj
+            mock_restic_run_cmd.return_value = ["restic_cmd"]
+            self.obj().restore(
+                force=True,
+                snapshot="backup_snapshot_1",
+                target_volume="target_vol",
+                executor="apple_container",
+            )
+
+            mock_restic_run_cmd.assert_called_once_with(
+                extra_docker_params=["-v target_vol:/restore_vol_target_vol"],
+                restic_args=[
+                    "restore",
+                    "123abc:/source_vol_abc_vol",
+                    "--target=/restore_vol_target_vol",
+                ],
+                executor="apple_container",
+            )
+
+    @patch.object(BackupMgr, "determine_volume_executor")
+    @patch.object(BackupMgr, "restic_run_cmd")
+    @patch.object(BackupMgr, "get_snapshot_by")
+    def test_restore_executor_priority(
+        self, mock_get_snapshot_by: MagicMock, mock_restic_run_cmd: MagicMock,
+        mock_determine_executor: MagicMock
+    ) -> None:
+        """Test that explicit executor takes priority over determined executor"""
+        with mock_shell_exec() as msh:
+            mock_get_snapshot_by.return_value = sample_snapshot_obj
+            mock_restic_run_cmd.return_value = ["restic_cmd"]
+            mock_determine_executor.return_value = "default_executor"
+            
+            self.obj().restore(
+                force=True,
+                snapshot="backup_snapshot_1",
+                target_volume="target_vol",
+                executor="apple_container",
+            )
+
+            # Should NOT call determine_volume_executor when explicit executor is provided
+            mock_determine_executor.assert_not_called()
+            mock_restic_run_cmd.assert_called_once_with(
+                extra_docker_params=["-v target_vol:/restore_vol_target_vol"],
+                restic_args=[
+                    "restore",
+                    "123abc:/source_vol_abc_vol",
+                    "--target=/restore_vol_target_vol",
+                ],
+                executor="apple_container",
+            )
+
+
+class TestBackupMgrExecutor(TestCase):
+    """Test executor-specific functionality for BackupMgr"""
+    maxDiff = 10_000
+
+    def obj(self, executor: str = None, **backup_conf_kwargs) -> BackupMgr:
+        kwargs = dict(
+            cfg=dummy_main_cfg(backup=dict(no_password=True) | backup_conf_kwargs)
+        )
+        return BackupMgr(vol_mgr=VolumeMgr(**kwargs), executor=executor)
+
+    def test_executor_init(self) -> None:
+        """Test that executor is properly initialized"""
+        o = self.obj(executor="apple_container")
+        self.assertEqual(o._executor, "apple_container")
+
+        o = self.obj()
+        self.assertIsNone(o._executor)
+
+    def test_get_docker_bin_default(self) -> None:
+        """Test docker bin resolution with default executor"""
+        o = self.obj()
+        self.assertEqual(o.get_docker_bin(), "docker")
+        self.assertEqual(o.get_docker_bin(executor="default"), "docker")
+
+    def test_get_docker_bin_custom_executor(self) -> None:
+        """Test docker bin resolution with custom executor"""
+        o = self.obj(executor="apple_container")
+        self.assertEqual(o.get_docker_bin(), "container")
+
+    def test_get_docker_bin_executor_override(self) -> None:
+        """Test docker bin with executor parameter override"""
+        o = self.obj()  # No executor set
+        self.assertEqual(o.get_docker_bin(executor="apple_container"), "container")
+
+    def test_restic_run_cmd_with_executor(self) -> None:
+        """Test restic command uses correct docker binary based on executor"""
+        o = self.obj(executor="apple_container", path=dict(default="/backup"))
+        cmd = o.restic_run_cmd(restic_args=["init"])
+        
+        self.assertEqual(cmd[0], "container", "Should use container binary")
+        self.assertIn("restic/restic:0.18.0", cmd)
+
+    def test_determine_volume_executor_from_volume_config(self) -> None:
+        """Test executor determination from volume configuration"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            volumes=dict(test_vol=dict(executor="apple_container"))
+        )
+        o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+        
+        executor = o.determine_volume_executor(vol_name="test_vol")
+        self.assertEqual(executor, "apple_container")
+
+    def test_determine_volume_executor_from_single_program(self) -> None:
+        """Test executor determination from single program using volume"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            programs=dict(
+                prog1=dict(
+                    image="test:1.0",
+                    exec="test",
+                    executor="apple_container",
+                    volumes=["my_vol:/data"]
+                )
+            )
+        )
+        o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+        
+        executor = o.determine_volume_executor(vol_name="my_vol")
+        self.assertEqual(executor, "apple_container")
+
+    def test_determine_volume_executor_multiple_programs(self) -> None:
+        """Test executor determination when multiple programs use volume"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            programs=dict(
+                prog1=dict(
+                    image="test:1.0",
+                    exec="test",
+                    executor="apple_container",
+                    volumes=["shared_vol:/data1"]
+                ),
+                prog2=dict(
+                    image="test:2.0",
+                    exec="test2",
+                    executor="default",
+                    volumes=["shared_vol:/data2"]
+                )
+            )
+        )
+        o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+        
+        executor = o.determine_volume_executor(vol_name="shared_vol")
+        self.assertIsNone(executor, "Should return None when multiple programs use volume")
+
+    def test_determine_volume_executor_priority(self) -> None:
+        """Test that volume config takes priority over program executor"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            volumes=dict(test_vol=dict(executor="apple_container")),
+            programs=dict(
+                prog1=dict(
+                    image="test:1.0",
+                    exec="test",
+                    executor="default",
+                    volumes=["test_vol:/data"]
+                )
+            )
+        )
+        o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+        
+        executor = o.determine_volume_executor(vol_name="test_vol")
+        self.assertEqual(executor, "apple_container", "Volume config should take priority")
+
+    @patch.object(BackupMgr, "ensure_restic_repository")
+    @patch.object(VolumeMgr, "file_exists_in_vol")
+    @patch.dict(os.environ, dict(HOME="/home/user1"))
+    def test_create_with_executor(
+        self, mock_file_exists_in_vol: MagicMock, m_ensure_restic_repo: MagicMock
+    ) -> None:
+        """Test create backup uses determined executor"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            volumes=dict(test_vol=dict(executor="apple_container"))
+        )
+        
+        mock_file_exists_in_vol.return_value = False
+        
+        with mock_shell_exec() as msh:
+            o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+            o.create(targets=["test_vol"])
+            
+            # Verify container binary is used
+            cmd = msh.call_args[0][0]
+            self.assertTrue(cmd.startswith("container run"), 
+                          f"Should use 'container' binary, got: {cmd[:20]}")
+
+    @patch.object(BackupMgr, "get_snapshot_by")
+    @patch.dict(os.environ, dict(HOME="/home/user1"))
+    def test_restore_with_determined_executor(
+        self, mock_get_snapshot_by: MagicMock
+    ) -> None:
+        """Test restore uses executor determined from volume config"""
+        cfg = dummy_main_cfg(
+            backup=dict(no_password=True),
+            volumes=dict(test_vol=dict(executor="apple_container"))
+        )
+        
+        mock_get_snapshot_by.return_value = sample_snapshot_obj
+        
+        with mock_shell_exec() as msh:
+            o = BackupMgr(vol_mgr=VolumeMgr(cfg=cfg))
+            o.restore(
+                force=True,
+                snapshot="backup_snapshot_1",
+                target_volume="test_vol",
+            )
+            
+            # Verify container binary is used (determined from volume config)
+            cmd = msh.call_args[0][0]
+            self.assertTrue(cmd.startswith("container run"), 
+                          f"Should use 'container' binary from determined executor, got: {cmd[:20]}")
+
+
+class TestVolumeMgrGetBackupMgr(TestCase):
+    """Test VolumeMgr.get_backup_mgr method"""
+
+    def test_get_backup_mgr_with_executor(self) -> None:
+        """Test getting backup manager with executor"""
+        cfg = dummy_main_cfg(backup=dict(no_password=True))
+        vol_mgr = VolumeMgr(cfg=cfg)
+        
+        backup_mgr = vol_mgr.get_backup_mgr(executor="apple_container")
+        self.assertEqual(backup_mgr._executor, "apple_container")
+
+    def test_get_backup_mgr_without_executor(self) -> None:
+        """Test getting backup manager without executor"""
+        cfg = dummy_main_cfg(backup=dict(no_password=True))
+        vol_mgr = VolumeMgr(cfg=cfg)
+        
+        backup_mgr = vol_mgr.get_backup_mgr()
+        self.assertIsNone(backup_mgr._executor)
 
 
 if __name__ == "__main__":
