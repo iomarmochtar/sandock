@@ -17,6 +17,14 @@ tasks:
           SUB_CMD: install
           ARGS: --with=dev
 
+  test-s:
+    desc: Run a specific test method
+    requires:
+      vars: [TMETHOD]
+    cmds:
+      - task: poetry
+        vars: {ARGS: 'python -m unittest discover -s tests -k {{.TMETHOD}}'}
+
   test:
     cmds:
       - for:

@@ -1,0 +1,95 @@
+x-backup-vol: &backup-vol
+  backup.mochtar.net: "true"
+
+x-backup-vol-labels: &backup-vol-labels
+  labels:
+    <<: *backup-vol
+
+volumes:
+  claude-code_data_wal:
+    <<: *backup-vol-labels
+
+programs:
+  ai-base:
+    image: omr:ai-base
+    build:
+      dockerfile_inline: |
+        FROM node:25.0.0-trixie-slim
+
+        RUN apt update && \
+            apt install -y --no-install-recommends ca-certificates curl tar git jq tmux gh && \
+            rm -rf /var/lib/apt/lists/* && \
+
+        RUN curl -fsSL https://herdr.dev/install.sh | sh
+        RUN npm install -g @fission-ai/openspec@2.1.0
+
+  claude-code:
+    image: omr:claude-code
+    build:
+      depends_on: omr:ai-base
+      dockerfile_inline: |
+        FROM omr:ai-base
+
+        ARG VERSION="latest"
+        ARG ARCH="arm64"
+        ARG CC_WRAPPER="/opt/claude/wrapper.sh"
+
+        RUN mkdir -p /opt/claude && curl -fsSL https://claude.ai/install.sh | bash -s ${VERSION} && \
+            echo 'export PATH="$HOME/.local/bin:$PATH"' >> /root/.bashrc
+
+        RUN cat <<EOF > ${CC_WRAPPER}
+        #!/bin/bash
+
+        CFG=/claude/credentials.json
+        CLAUDE_DATA=\$HOME/.claude
+        CLAUDE_CONFIG=\$CO_DATA/.credentials.json
+        mkdir -p /claude \$CLAUDE_DATA
+        test -f \$CLAUDE_CONFIG && rm \$CLAUDE_CONFIG
+        test -f \$CFG || touch \$CFG
+        ln -s \$CFG \$CLAUDE_CONFIG
+
+        # it's on an isolated env
+        /root/.local/bin/claude \$CLAUDE_ARGS \$*
+        EOF
+
+        RUN chmod +x ${CC_WRAPPER} && mkdir -p /root/.claude
+
+        RUN cat <<EOF > /root/.claude.json
+        {
+          "hasCompletedOnboarding": true,
+          "lastOnboardingVersion": "1.0",
+          "projects": {
+            "/sandbox": {
+              "hasTrustDialogAccepted": true
+            }
+          }
+        }
+        EOF
+
+        RUN cat <<EOF > /root/.claude/settings.json
+        {
+          "enabledPlugins": {
+            "caveman@caveman": true
+          }
+        }
+        EOF
+
+        RUN \
+        ${CC_WRAPPER} plugin marketplace add anthropics/claude-plugins-official &&\
+        ${CC_WRAPPER} plugin marketplace add JuliusBrussee/caveman &&\
+        ${CC_WRAPPER} plugin install caveman@caveman &&\
+        ${CC_WRAPPER} plugin install superpowers@claude-plugins-official &&\
+        openspec --version &&\
+        openspec init --scope global --tools claude
+
+        RUN mkdir -p /root/.config/herdr && cat <<EOF > /root/.config/herdr/config.toml
+        [terminal]
+        default_shell = "zsh"
+        EOF
+
+  wal-claude:
+    extends: [claude-code]
+    volumes:
+      - fetch_prop(programs.claude-code.volumes)
+      - claude-code_data_wal:/claude
+      - wal-claude-data:/root/.claude

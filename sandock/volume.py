@@ -1,15 +1,16 @@
 import json
 import re
+from dataclasses import dataclass
+from datetime import datetime
 from getpass import getpass
 from pathlib import Path
-from dataclasses import dataclass
 from typing import List, Optional, Union
-from datetime import datetime
-from .exceptions import SandboxVolumeExec, SandboxVolumeNotFound
+
 from .config import MainConfig
 from .config.backup import Backup as BackupCfg
+from .exceptions import SandboxExecution, SandboxVolumeExec, SandboxVolumeNotFound
 from .sandbox import VOL_LABEL_CREATED_BY
-from .shared import run_shell, log, KV, ensure_home_dir_special_prefix
+from .shared import EXECUTOR_DEFAULT, KV, ensure_home_dir_special_prefix, log, run_shell
 
 BACKUP_MOUNT = "/backup_repo"
 RESTORE_MOUNT_PREFIX = "/restore_vol_"
@@ -36,6 +37,7 @@ class BackupSnapshot(object):
     backup_time: datetime
     path: str
     bytes: int
+    executor: Optional[str] = None
 
     @property
     def vol_name(self) -> str:
@@ -47,8 +49,8 @@ class BackupSnapshot(object):
         return bytes_to_readable(num_bytes=self.bytes)
 
     @classmethod
-    def from_raw(self, data: KV) -> "BackupSnapshot":
-        return self(
+    def from_raw(cls, data: KV) -> "BackupSnapshot":
+        return cls(
             id=data["short_id"],
             path=data["paths"][0],
             bytes=data["summary"]["total_bytes_processed"],
@@ -126,14 +128,20 @@ class VolumeMgr(object):
     def backup(self) -> "BackupMgr":
         return BackupMgr(vol_mgr=self)
 
+    def get_backup_mgr(self, executor: Optional[str] = None) -> "BackupMgr":
+        """Get backup manager with optional executor override"""
+        return BackupMgr(vol_mgr=self, executor=executor)
+
 
 class BackupMgr(object):
     vol_mgr: VolumeMgr
     # this only used once
     _backup_password: Optional[str] = None
+    _executor: Optional[str] = None
 
-    def __init__(self, vol_mgr: VolumeMgr):
+    def __init__(self, vol_mgr: VolumeMgr, executor: Optional[str] = None):
         self.vol_mgr = vol_mgr
+        self._executor = executor
         if not self.cfg.no_password:
             self._backup_password = getpass("backup password: ")
 
@@ -152,13 +160,35 @@ class BackupMgr(object):
         # returning restic config file inside repository, as the key indicator for some action (check initialized, etc)
         return Path(self.backup_dir, "config")
 
+    def get_docker_bin(self, executor: Optional[str] = None) -> str:
+        # Get docker binary path based on executor
+        if executor is None:
+            executor = self._executor
+
+        if executor is None or executor == EXECUTOR_DEFAULT:
+            return self.vol_mgr.cfg.execution.docker_bin
+
+        executor_cfg = self.vol_mgr.cfg.executors.get(executor)
+        if not executor_cfg:
+            raise SandboxExecution(f"Executor `{executor}` is not defined")
+
+        return (
+            executor_cfg.bin_path
+            if executor_cfg.bin_path
+            else self.vol_mgr.cfg.execution.docker_bin
+        )
+
     def restic_run_cmd(
-        self, extra_docker_params: List[str] = [], restic_args: List[str] = []
+        self,
+        extra_docker_params: List[str] = [],
+        restic_args: List[str] = [],
+        executor: Optional[str] = None,
     ) -> List[str]:
         # compose restric command execution in container
+        docker_bin = self.get_docker_bin(executor=executor)
         cmd = (
             [
-                self.vol_mgr.cfg.execution.docker_bin,
+                docker_bin,
                 "run",
                 "-it",
                 "--rm",
@@ -204,6 +234,43 @@ class BackupMgr(object):
         # returning the form of path name inside restic container
         return f"{SOURCE_MOUNT_PREFIX}{vol_name}"
 
+    def determine_volume_executor(self, vol_name: str) -> Optional[str]:
+        """
+        Determine executor for a volume based on:
+        1. Volume configuration if exists
+        2. Program executor if volume is attached to only one program
+        3. Default executor otherwise
+        """
+        # Check if volume has explicit executor configuration
+        volume_cfg = self.vol_mgr.cfg.volumes.get(vol_name)
+        if volume_cfg and volume_cfg.executor:
+            log.debug(
+                f"Using executor from volume config for `{vol_name}`: {volume_cfg.executor}"
+            )
+            return volume_cfg.executor
+
+        # Check which programs use this volume
+        programs_using_volume = []
+        for prog_name, prog_cfg in self.vol_mgr.cfg.programs.items():
+            for vol_mount in prog_cfg.volumes:
+                # Parse volume mount to get volume name
+                # Format: "vol_name:mount_point" or "vol_name:mount_point:options"
+                vol_parts = vol_mount.split(":")
+                if vol_parts[0] == vol_name:
+                    programs_using_volume.append((prog_name, prog_cfg))
+                    break
+
+        # If volume is attached to exactly one program, use its executor
+        if len(programs_using_volume) == 1:
+            prog_name, prog_cfg = programs_using_volume[0]
+            if prog_cfg.executor != EXECUTOR_DEFAULT:
+                log.debug(
+                    f"Using executor from program `{prog_name}` for volume `{vol_name}`: {prog_cfg.executor}"
+                )
+                return prog_cfg.executor
+
+        return None
+
     def create(self, targets: List[str], excludes: List[str] = []) -> None:
         # backup one or more volume target
         self.ensure_restic_repository()
@@ -221,6 +288,12 @@ class BackupMgr(object):
                 continue
 
             log.info(f"begin volume backup `{target_vol}`")
+
+            # Determine executor for this volume
+            vol_executor = self.determine_volume_executor(vol_name=target_vol)
+            if vol_executor:
+                log.info(f"Using executor `{vol_executor}` for volume `{target_vol}`")
+
             backup_ignore_exists = False
             if self.vol_mgr.file_exists_in_vol(
                 name=target_vol,
@@ -250,6 +323,7 @@ class BackupMgr(object):
                     ),
                     source_mountpoint,
                 ],
+                executor=vol_executor,
             )
 
             run_shell(command=backup_cmd, capture_output=False)
@@ -281,7 +355,9 @@ class BackupMgr(object):
             log.debug(f"snapshot by ID `{id}` is not found ~> {snapshot_byid_output}")
             raise SandboxVolumeNotFound(f"backup snapshot by id `{id}` is not found")
 
-        return BackupSnapshot.from_raw(data=json.loads(snapshot_byid_output)[0])
+        snapshot_output = json.loads(snapshot_byid_output)
+        log.debug(f"snapshot output: {snapshot_output}")
+        return BackupSnapshot.from_raw(data=snapshot_output[0])
 
     def restore(
         self,
@@ -290,6 +366,7 @@ class BackupMgr(object):
         force: bool = False,
         excludes: List[str] = [],
         overwrite: Optional[str] = None,
+        executor: Optional[str] = None,
     ) -> None:
         # restore backup result (snapshot) to a specific volume
         if not force and self.vol_mgr.vol_exists(name=target_volume):
@@ -300,6 +377,17 @@ class BackupMgr(object):
         if isinstance(snapshot, str):
             snapshot = self.get_snapshot_by(id=snapshot)
 
+        # Determine executor for this volume
+        vol_executor = (
+            executor
+            if executor
+            else self.determine_volume_executor(vol_name=target_volume)
+        )
+        if vol_executor:
+            log.info(
+                f"Using executor `{vol_executor}` for restore to volume `{target_volume}`"
+            )
+
         restore_mount_point = f"{RESTORE_MOUNT_PREFIX}{target_volume}"
         restore_cmd = self.restic_run_cmd(
             extra_docker_params=[f"-v {target_volume}:{restore_mount_point}"],
@@ -308,6 +396,7 @@ class BackupMgr(object):
                 f"{snapshot.id}:{snapshot.path}",
                 f"--target={restore_mount_point}",
             ],
+            executor=vol_executor,
         )
         restore_cmd.extend([f"--exclude={ex}" for ex in excludes])
 

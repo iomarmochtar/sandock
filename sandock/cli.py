@@ -157,6 +157,9 @@ class CmdVolume(BaseCommand):
         backup_sub.add_argument(
             "-e", "--exclude", action="append", help="explicit exclude volume to backup"
         )
+        backup_sub.add_argument(
+            "--executor", help="override executor for volume backup operations", default=None
+        )
         backup_parser = backup_sub.add_subparsers(dest="backup_action")
 
         # backup - snapshot
@@ -207,6 +210,9 @@ class CmdVolume(BaseCommand):
             default="never",
             choices=["always", "if-changed", "if-newer", "never"],
         )
+        restore_sub.add_argument(
+            "--executor", help="override executor for volume restore operations", default=None
+        )
 
         # backup - restic
         restic_sub = backup_parser.add_parser(
@@ -222,10 +228,13 @@ class CmdVolume(BaseCommand):
         )
 
     def run_backup(self, vol_mgr: VolumeMgr) -> None:
+        # Get backup manager with optional executor override
+        executor = getattr(self.args, 'executor', None)
+        backup_mgr = vol_mgr.get_backup_mgr(executor=executor)
         # snapshot handler
         if self.args.backup_action == "snapshot":
             datetime_format = "%Y-%m-%d %H:%M:%S"
-            for snapshot in vol_mgr.backup.snapshot_list(
+            for snapshot in backup_mgr.snapshot_list(
                 specific_volname=self.args.vol, show_all=self.args.all
             ):
                 self.output(
@@ -236,14 +245,15 @@ class CmdVolume(BaseCommand):
 
         # restore handler
         if self.args.backup_action == "restore":
-            backup_mgr = vol_mgr.backup
             snapshot = backup_mgr.get_snapshot_by(id=self.args.snapshot_id)
+            restore_executor = getattr(self.args, 'executor', None)
             backup_mgr.restore(
                 snapshot=snapshot,
                 target_volume=self.args.vol,
                 force=self.args.force,
                 excludes=self.args.exclude or [],
                 overwrite=self.args.overwrite,
+                executor=restore_executor,
             )
             return
 
@@ -254,7 +264,7 @@ class CmdVolume(BaseCommand):
                 docker_params.append(self.args.extra_run_args)
 
             run_shell(
-                command=vol_mgr.backup.restic_run_cmd(
+                command=backup_mgr.restic_run_cmd(
                     extra_docker_params=docker_params,
                     restic_args=self.args.restic_params,
                 ),
@@ -296,7 +306,7 @@ class CmdVolume(BaseCommand):
             log.warning("no any volume backup target available")
             return
 
-        vol_mgr.backup.create(targets=targets, excludes=self.args.exclude or [])
+        backup_mgr.create(targets=targets, excludes=self.args.exclude or [])
 
     def main(self) -> None:
         vol_mgr = VolumeMgr(cfg=self.config)
